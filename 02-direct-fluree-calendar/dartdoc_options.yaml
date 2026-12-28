@@ -1,0 +1,19 @@
+dartdoc:
+  includePrivate: true
+  showUndocumentedCategories: true
+  categoryOrder:
+    - "UI & Entry Point"
+    - "Data Model"
+    - "Storage & Networking"
+  categories:
+    "UI & Entry Point":
+      markdown: README.md
+    "Data Model":
+      markdown: README.md
+    "Storage & Networking":
+      markdown: README.md
+  errors:
+    - unresolved-doc-reference
+  warnings:
+    - tool-error
+

@@ -1,0 +1,37 @@
+# Dart & Flutter build artifacts
+**/.dart_tool/
+**/.packages
+**/build/
+**/pubspec.lock
+
+# Generated API documentation (regenerate anytime with `dart doc`)
+**/doc/api/
+
+# IDE & OS files
+**/.idea/
+**/.vscode/
+.DS_Store
+
+# Dart & Flutter build artifacts
+**/.dart_tool/
+**/.packages
+**/build/
+**/pubspec.lock
+
+# Generated API documentation (regenerate anytime with `dart doc`)
+**/doc/api/
+
+# Clojure CLI cache
+**/.cpcache/
+
+# Editor swap files & OS clutter
+*.swp
+*.swo
+*~
+**/.idea/
+**/.vscode/
+.DS_Store
+
+# Manual backup folders (optional—remove this line if you want bk-up/ on GitHub)
+**/bk-up/
+

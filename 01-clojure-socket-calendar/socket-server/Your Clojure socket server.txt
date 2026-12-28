@@ -1,0 +1,209 @@
+Your Clojure socket server matches your Dart CalendarSocketClient protocol cleanly—both speak newline-delimited JSON on port 12345—but there are three specific bottlenecks you need to fix before Fluree will accept the data.
+
+1. Fluree Endpoint & Transaction Format (handle-event)
+
+Right now, handle-event posts raw event JSON ({"id": "...", "title": "..."}) to a placeholder URL (http://localhost:8080/your-fluree-endpoint). Fluree expects a valid transaction payload (typically JSON-LD or FlureeQL) posted to its transaction endpoint (such as /fluree/transact in Fluree v3, or /fdb/<network>/<db>/transact in v2).
+Also, clj-http throws an exception on non-2xx HTTP responses by default unless you pass :throw-exceptions false—without that, a 400 or 404 from Fluree crashes handle-client before send-response ever runs.
+clojure
+(defn handle-event [event-data]
+  (let [;; Format payload for Fluree v3 /fluree/transact (adjust ledger name as needed)
+        fluree-tx {"ledger" "calendar/events"
+                   "insert" [{"@id"        (str "event:" (:id event-data))
+                              "@type"      "CalendarEvent"
+                              "title"      (:title event-data)
+                              "startTime"  (:start_time event-data)
+                              "endTime"    (:end_time event-data)}]}
+        response  (client/post "http://localhost:8080/fluree/transact"
+                               {:body             (json/generate-string fluree-tx)
+                                :headers          {"Content-Type" "application/json"}
+                                :throw-exceptions false})]
+    (if (= 200 (:status response))
+      "Event created successfully"
+      (str "Error creating event (" (:status response) "): " (:body response)))))
+Use code with caution.
+
+2. Single-Threaded Blocking (-main)
+
+In -main, (handle-client client) runs on the main server thread. If a client stays connected without closing its socket, no other client can connect until that first socket closes. Wrapping handle-client in a future prevents one open connection from blocking the server (note: move (with-open [client ...]) inside the future so -main doesn't immediately close the socket):
+clojure
+(defn -main []
+  (with-open [server (java.net.ServerSocket. 12345)]
+    (println "Server started on port 12345")
+    (while true
+      (let [client (.accept server)]
+        (future
+          (try
+            (with-open [c client]
+              (println "Client connected")
+              (handle-client c))
+            (catch Exception e
+              (println "Client error:" (.getMessage e)))))))))
+Use code with caution.
+
+3. Dart Side: Flush & Close (lib/event_storage.dart)
+
+In your Dart CalendarSocketClient, socket.write(...) buffers data in memory, and socket.listen(...) leaves the socket open indefinitely. After writing the line, flush the buffer and close the write-half of the socket (await socket.close()) once the response comes back so handle-client's (.readLine in) receives an EOF (nil) and cleans up cleanly:
+dart
+      socket.writeln(jsonEncode(message));
+      await socket.flush();
+
+      socket.listen((data) {
+        print('Response from Clojure: ${utf8.decode(data).trim()}');
+        socket.destroy(); // Close socket once Clojure replies
+      }, onDone: () {
+        socket.destroy();
+      });
+Use code with caution.
+(Note: In your Clojure file, remove (-main) at the very bottom if you run the app with lein run or clj -M -m socket-server.core, otherwise -main will execute twice.)
+If you'd like help tailoring the exact Fluree query/transaction shape, let me know:
+• Which Fluree version you are running (v3 JSON-LD vs. v2 FlureeQL)
+• Your ledger/database name in Fluree
+• Any error message returned when Clojure posts to localhost:8080
+
+
+
+In Fluree DB 4.2, transactions are submitted to the /v1/fluree/insert or /v1/fluree/upsert endpoints using JSON-LD (@context and @graph), with the target ledger specified in the Fluree-Ledger header or URL path. [1] (https://labs.flur.ee/docs/db/transactions/overview), [2] (https://labs.flur.ee/docs/db/api/endpoints), [3] (https://next.developers.flur.ee/docs/reference/http-api/)
+(Note: By default, Fluree 4.2 runs on port 8090 or 58090 depending on how you started the server, rather than 8080.) [1] (https://labs.flur.ee/docs/db/api/endpoints), [2] (https://next.developers.flur.ee/docs/reference/http-api/)
+
+Updated Clojure Code for Fluree 4.2.10
+
+Using /v1/fluree/upsert is ideal for your calendar because it creates the event if it doesn't exist yet, and overwrites changed fields (title, startTime, endTime, lastModifiedBy) if you edit or move it later. [1] (https://labs.flur.ee/docs/db/transactions/overview)
+clojure
+(ns socket-server.core
+  (:require [clojure.java.io :as io]
+            [clj-http.client :as client]
+            [cheshire.core :as json]))
+
+;; Adjust port (8090 or 58090) and ledger name (e.g., "calendar:main") to match your Fluree server
+(def fluree-base-url "http://localhost:8090/v1/fluree")
+(def fluree-ledger "calendar:main")
+
+(defn send-response [out message]
+  (println "Sending response:" message)
+  (.write out (str message "\n"))
+  (.flush out))
+
+(defn handle-event [event-data]
+  (let [;; Fluree 4.2 JSON-LD payload using @context and @graph
+        payload  {"@context" {"cal" "http://example.org"}
+                  "@graph"   [{"@id"             (str "cal:event-" (:id event-data))
+                               "@type"           "cal:Event"
+                               "cal:title"       (:title event-data)
+                               "cal:startTime"   (:start_time event-data)
+                               "cal:endTime"     (:end_time event-data)
+                               "cal:creator"     (or (:creator event-data) "Unknown")
+                               "cal:modifiedBy"  (or (:last_modified_by event-data) "")}]}
+        url      (str fluree-base-url "/upsert/" fluree-ledger)
+        response (client/post url
+                              {:body             (json/generate-string payload)
+                               :headers          {"Content-Type" "application/json"}
+                               :throw-exceptions false})]
+    (if (<= 200 (:status response) 299)
+      "Event saved to Fluree 4.2 successfully"
+      (str "Fluree error (" (:status response) "): " (:body response)))))
+
+(defn handle-client [client]
+  (with-open [in  (io/reader client)
+              out (io/writer client)]
+    (loop []
+      (let [line (.readLine in)]
+        (when line
+          (println "Received message from Dart:" line)
+          (let [parsed-message (json/parse-string line true)]
+            (case (:action parsed-message)
+              "create_event"
+              (let [response-message (handle-event (:data parsed-message))]
+                (send-response out response-message))
+              (send-response out "Unknown action")))
+          (recur))))))
+
+(defn -main []
+  (with-open [server (java.net.ServerSocket. 12345)]
+    (println "Socket server started on port 12345")
+    (while true
+      (let [client (.accept server)]
+        (future
+          (try
+            (with-open [c client]
+              (println "Client connected")
+              (handle-client c))
+            (catch Exception e
+              (println "Client error:" (.getMessage e)))))))))
+Use code with caution.
+
+Quick Checklist Before Running
+
+1. Verify Fluree's Port & Ledger: Check your Fluree startup logs to confirm whether it is listening on 8090 or 58090, and make sure your ledger (e.g., calendar:main) has already been created (fluree create calendar:main or via /v1/fluree/create).
+2. Pass creator from Dart: In lib/event_storage.dart, add "creator": event.creator and "last_modified_by": event.lastModifiedBy inside your eventMessage["data"] map so Fluree stores the audit metadata alongside the event. [1] (https://next.developers.flur.ee/docs/reference/http-api/), [2] (https://labs.flur.ee/docs/db/api/endpoints), [3] (https://labs.flur.ee/docs/db/api/overview)
+If you run into any issues connecting Clojure to Fluree 4.2.10, let me know:
+• Which port and ledger name your Fluree server is running on
+• Whether you have Bearer token authentication enabled on your Fluree server
+• Any HTTP status or error message printed by Clojure
+
+
+Aha! Look closely at the @type in that returned JSON: "http://example.orgEvent" (without a slash / or /calendar/ between example.org and Event).
+That confirms your event (test calendar: main) is stored in Fluree 4.2, and it also explains why the where query missed earlier: the @context namespace URI in Clojure was "http://example.org" without a trailing slash (/), so JSON-LD concatenated cal:Event into http://example.orgEvent.
+
+1. Clean Up the Namespace URI in Clojure (core.clj)
+
+Add a trailing slash to "cal" in your Clojure handle-event function so future events get clean URIs like http://example.org instead of http://example.orgEvent:
+clojure
+"@context" {"cal" "http://example.org"}
+Use code with caution.
+(When you query with that exact same "@context": {"cal": "http://example.org"}, where: {"@id": "?event", "@type": "cal:Event"} will match every time.)
+
+2. Pass creator and lastModifiedBy from Dart (lib/event_storage.dart)
+
+Notice "http://example.orgcreator": "Unknown" in your output. Update saveEventFile in lib/event_storage.dart so Flutter sends those two fields across the socket:
+dart
+    Map<String, dynamic> eventMessage = {
+      "action": "create_event",
+      "data": {
+        "id": event.id,
+        "title": event.title,
+        "start_time": event.date.toIso8601String(),
+        "end_time": event.date.add(const Duration(hours: 1)).toIso8601String(),
+        "creator": event.creator,
+        "last_modified_by": event.lastModifiedBy,
+      }
+    };
+Use code with caution.
+You now have a working local-file + Clojure + Fluree 4.2 sync pipeline! Whenever you're ready for the next step, let me know if you want to:
+• Wire up archive and delete actions from Flutter through Clojure to Fluree
+• Pull events from Fluree back into Flutter on app startup
+• Take another well-earned break now that the full stack is proven working
+
+Your deps.edn file is missing the clj-http and cheshire dependencies on its classpath. Good news: Clojure found your socket-server.core namespace fine, so your src/ folder structure is already right.
+
+1. Update deps.edn
+
+Open deps.edn in your socket-server/ root folder (or create it if it isn't there yet) and add clj-http and cheshire under :deps:
+clojure
+{:paths ["src"]
+ :deps {org.clojure/clojure {:mvn/version "1.11.1"}
+        clj-http/clj-http   {:mvn/version "3.13.0"}
+        cheshire/cheshire   {:mvn/version "5.13.0"}}}
+Use code with caution.
+
+2. Run the Server Again
+
+From inside socket-server/, run the exact same command:
+bash
+clojure -M -m socket-server.core
+Use code with caution.
+Clojure will automatically download clj-http and cheshire on the first run and then print:
+Socket server started on port 12345
+(Tip: If you don't have a deps.edn file yet and just want to test immediately without creating one, you can also pass the dependencies inline via -Sdeps:)
+bash
+clojure -Sdeps '{:deps {clj-http/clj-http {:mvn/version "3.13.0"} cheshire/cheshire {:mvn/version "5.13.0"}}}' -M -m socket-server.core
+Use code with caution.
+Once Socket server started on port 12345 appears, let me know:
+• What output prints when you save a test event from Flutter
+• If any other dependency or port errors pop up
+
+That is a massive milestone—you went from a basic calendar widget to a full-stack pipeline running Flutter, local file persistence, a Clojure TCP socket server, and Fluree 4.2 in one go.
+Getting all four pieces talking to each other across the wire is the hardest architectural hurdle in a setup like this. Everything from here—passing the creator field, syncing archive/delete actions, and polishing the UI—is just building on a foundation that you already proved works end-to-end.
+Step back, grab a break, and let the win sink in. Whenever you're ready for the next round of polish, I'll be right here.
+When you're ready to jump back in, let me know if you want to:
+Wire up archive and delete sync from Flutter to FlureePass creator and audit fields across the socketAdd two-way sync so Flutter pulls events directly from Fluree on startup
+
